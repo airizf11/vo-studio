@@ -3,7 +3,7 @@ import json
 
 from nbkit import DRIVE_ROOT, ROOT, code, md, write_notebook
 
-data = json.loads((ROOT / "build" / "data" / "riziyan-transcripts.json").read_text())
+data = json.loads((ROOT / "scripts" / "data" / "riziyan-transcripts.json").read_text())
 
 INTRO = """
 # 🧹 Migrasi Drive (sekali jalan)

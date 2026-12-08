@@ -14,3 +14,9 @@ __pycache__/
 *.pyc
 .DS_Store
 .ipynb_checkpoints/
+
+# Local data folder & packaging artifacts
+data/
+build/
+dist/
+*.egg-info/
