@@ -13,17 +13,16 @@ Results go to `<DATA_DIR>/output/<date>/`.
 ⚠️ Only clone your own voice or voices whose owners agreed. Label published content as AI-generated.
 """
 
-SETTINGS = """
+SETTINGS_TEMPLATE = """
 # Settings
-REPO = 'https://github.com/<github-user>/vo-studio'   # ← your fork / the project repo
+REPO = 'https://github.com/airizf11/vo-studio'       # or your fork
 REF = 'main'                                          # branch or tag
-DATA_DIR = '/content/drive/MyDrive/vo-studio'         # data folder in your Drive
-DEFAULT_VOICE = ''                                    # voice shown first in the UI (optional)
+DATA_DIR = '{data_dir}'         # data folder in your Drive
+DEFAULT_VOICE = '{voice}'                                    # voice shown first in the UI (optional)
 """
 
 INSTALL = """
 import subprocess, sys, torch
-assert '<github-user>' not in REPO, 'Set REPO in the settings cell first.'
 assert torch.cuda.is_available(), 'No GPU: Runtime → Change runtime type → T4 GPU, then Run all again.'
 from google.colab import drive
 drive.mount('/content/drive')
@@ -38,7 +37,18 @@ if DEFAULT_VOICE:
 main(args)
 """
 
-cells = [md(INTRO), code(SETTINGS), code(INSTALL), code(RUN)]
+
+def build(data_dir: str = "/content/drive/MyDrive/vo-studio", voice: str = "") -> list:
+    return [md(INTRO), code(SETTINGS_TEMPLATE.format(data_dir=data_dir, voice=voice)), code(INSTALL), code(RUN)]
+
 
 if __name__ == "__main__":
-    write_notebook(cells, ROOT / "notebooks" / "colab.ipynb")
+    import argparse
+    from pathlib import Path
+
+    p = argparse.ArgumentParser(description="Generate the Colab launcher (defaults = public notebook in repo).")
+    p.add_argument("--data-dir", default="/content/drive/MyDrive/vo-studio")
+    p.add_argument("--voice", default="")
+    p.add_argument("--out", type=Path, default=ROOT / "notebooks" / "colab.ipynb")
+    a = p.parse_args()
+    write_notebook(build(a.data_dir, a.voice), a.out.resolve())

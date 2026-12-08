@@ -1,6 +1,6 @@
 # VO Studio
 
-[![Open in Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/<github-user>/vo-studio/blob/main/notebooks/colab.ipynb)
+[![Open in Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/airizf11/vo-studio/blob/main/notebooks/colab.ipynb)
 
 Voice-over studio built on [VoxCPM2](https://huggingface.co/openbmb/VoxCPM2) (Apache-2.0).
 Clone consenting voices from short reference recordings, **one recording per expression**, then generate single
@@ -14,7 +14,7 @@ Your voices and results stay in your own Google Drive (`MyDrive/vo-studio/` by d
 
 ### Local / server (NVIDIA GPU)
 ```bash
-pip install git+https://github.com/<github-user>/vo-studio
+pip install git+https://github.com/airizf11/vo-studio
 vo-studio --data ./data            # then open http://127.0.0.1:7860
 vo-studio --data ./data --share    # public gradio.live link
 ```
