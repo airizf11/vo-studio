@@ -20,3 +20,6 @@ data/
 build/
 dist/
 *.egg-info/
+
+# Personal notes, transcripts and one-off tools (never public)
+private/

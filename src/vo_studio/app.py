@@ -8,7 +8,7 @@ from .studio import Studio
 NEW_VOICE = "(suara baru)"
 SCRIPT_HELP = (
     "`@Tokoh = suara` · `[Tokoh/ekspresi] kalimat` · `[ekspresi] kalimat` · baris tanpa tag ikut sebelumnya.\n"
-    "```\n@Nara = dinda\n@Raka = riziyan\n[Nara/sedih] Aku nggak nyangka kamu tega.\n[Raka/marah] Kamu yang mulai duluan!\n```"
+    "```\n@Sari = dinda\n@Raka = andi\n[Sari/sedih] Aku nggak nyangka kamu tega.\n[Raka/marah] Kamu yang mulai duluan!\n```"
 )
 
 

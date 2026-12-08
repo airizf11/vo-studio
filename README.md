@@ -45,9 +45,9 @@ Google Drive for Desktop. No extra connector needed.
 
 ## Script syntax
 ```
-@Nara = dinda                        cast character → voice
-@Raka = riziyan
-[Nara/sedih] Aku nggak nyangka kamu tega.
+@Sari = dinda                        cast character → voice
+@Raka = andi
+[Sari/sedih] Aku nggak nyangka kamu tega.
 [Raka/marah] Kamu yang mulai duluan!
 Untagged lines inherit the previous speaker and expression.
 [hangat] Expression only = same speaker.
@@ -65,9 +65,8 @@ If a voice lacks the requested expression, it falls back to `netral` → `hangat
 ```
 src/vo_studio/     package: studio.py (core, model-agnostic), engine.py (VoxCPM2), app.py (Gradio), cli.py
 tests/             python3 -m unittest discover -s tests   (needs only ffmpeg)
-notebooks/         colab.ipynb (launcher), tools/migrate-drive.ipynb (one-off), archive/
+notebooks/         colab.ipynb (Colab launcher)
 scripts/           notebook generators (python3 scripts/build_colab.py)
-docs/              model notes, expression map + recording scripts
 ```
 
 ## Ethics
