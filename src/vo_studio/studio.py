@@ -5,10 +5,14 @@ import datetime as dt
 import json
 import os
 import tempfile
+import threading
+import time
 import zipfile
+from collections import deque
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Iterable, Protocol
+from typing import Callable, Iterator, Protocol
 
 from . import audio
 from .script import Line, parse_script
@@ -38,6 +42,32 @@ class Library:
     voices: dict[str, dict[str, Reference]] = field(default_factory=dict)
     missing_transcript: list[str] = field(default_factory=list)   # audio without .txt
     pending: list[str] = field(default_factory=list)              # .txt without audio (not recorded yet)
+
+
+class Stopped(Exception):
+    """Raised inside a job when the user pressed Stop."""
+
+
+@dataclass
+class JobStatus:
+    name: str
+    total: int
+    done: int = 0
+    detail: str = ""
+    started: float = field(default_factory=time.monotonic)
+    take_secs: list[float] = field(default_factory=list)
+
+    def take_done(self, secs: float) -> None:
+        self.done += 1
+        self.take_secs.append(secs)
+
+    def elapsed(self) -> float:
+        return time.monotonic() - self.started
+
+    def eta(self) -> float | None:
+        if not self.take_secs:
+            return None
+        return sum(self.take_secs) / len(self.take_secs) * max(self.total - self.done, 0)
 
 
 @dataclass
@@ -94,6 +124,9 @@ class Studio:
         self.synthesizer = synthesizer
         self.default_voice = default_voice
         self.library = Library()
+        self.job: JobStatus | None = None
+        self.log_lines: deque[str] = deque(maxlen=200)
+        self._stop = threading.Event()
         self.refresh()
 
     # ---- library -------------------------------------------------------------------------
@@ -127,40 +160,100 @@ class Studio:
         (vdir / f"{expression}.txt").write_text(transcript.strip(), encoding="utf-8")
         return vdir
 
+    # ---- jobs, progress, stop -------------------------------------------------------------
+    def log(self, message: str) -> None:
+        line = f"[{dt.datetime.now():%H:%M:%S}] {message}"
+        self.log_lines.append(line)
+        print(line, flush=True)
+
+    def request_stop(self) -> None:
+        """Ask the running job to stop after the take currently being generated."""
+        if self.job:
+            self._stop.set()
+            self.log("⏹ Stop diminta, berhenti setelah take yang sedang jalan.")
+
+    def _check_stop(self) -> None:
+        if self._stop.is_set():
+            raise Stopped()
+
+    @contextmanager
+    def _job(self, name: str, total_takes: int):
+        self._stop.clear()
+        self.job = JobStatus(name, int(total_takes))
+        self.log(f"▶ {name} ({total_takes} take)")
+        try:
+            yield self.job
+            self.log(f"✅ {name} selesai dalam {_fmt_secs(self.job.elapsed())}")
+        except Stopped:
+            self.log(f"⏹ {name} dihentikan ({self.job.done}/{self.job.total} take jadi)")
+            raise
+        except GeneratorExit:
+            self.log(f"⏹ {name} dibatalkan")
+            raise
+        finally:
+            self.job = None
+            self._stop.clear()
+
+    def status_text(self) -> str:
+        job = self.job
+        if job is None:
+            return "🟢 **Siap**"
+        eta = f" · sisa ±{_fmt_secs(job.eta())}" if job.eta() is not None else ""
+        stopping = " · ⏳ menghentikan…" if self._stop.is_set() else ""
+        return (f"🔴 **Sibuk:** {job.name} · take {job.done}/{job.total} · {_fmt_secs(job.elapsed())} berjalan"
+                f"{eta}{stopping}\n\n{job.detail}")
+
     # ---- synthesis -----------------------------------------------------------------------
     def _today(self) -> Path:
         return self.output_dir / dt.date.today().isoformat()
 
-    def synthesize(self, voice: str, expression: str, text: str, takes: int = 2, steps: int = 20,
-                   out_dir: Path | None = None, prefix: str = "", label: str | None = None) -> list[Path]:
-        if self.synthesizer is None:
-            raise RuntimeError("No synthesizer loaded")
-        ref = self.library.voices[voice][expression]
-        out_dir = out_dir or self._today() / "single"
+    def _iter_render(self, generate: Callable[[Path], None], takes: int, out_dir: Path, stem: str,
+                     detail: str) -> Iterator[Path]:
+        """Run `generate(raw_wav)` once per take; yield each post-processed `out_dir/<stem>_v<n>.wav`."""
         out_dir.mkdir(parents=True, exist_ok=True)
-        stem = f"{prefix}{slugify(label or voice)}-{expression}_{slugify(text, 28) or 'vo'}"
-        return self._render(lambda raw: self.synthesizer(text, ref.wav, ref.transcript, int(steps), raw),
-                            takes, out_dir, stem)
-
-    @staticmethod
-    def _render(generate: Callable[[Path], None], takes: int, out_dir: Path, stem: str) -> list[Path]:
-        """Run `generate(raw_wav)` once per take, post-process each into `out_dir/<stem>_v<n>.wav`."""
-        outputs = []
         with tempfile.TemporaryDirectory() as tmp:
             for take in range(1, int(takes) + 1):
+                self._check_stop()
+                if self.job:
+                    self.job.detail = f"{detail} · v{take}"
+                t0 = time.monotonic()
                 raw = Path(tmp) / "raw.wav"
                 generate(raw)
                 out = out_dir / f"{stem}_v{take}.wav"
                 audio.postprocess(raw, out)
-                outputs.append(out)
-        return outputs
+                secs = time.monotonic() - t0
+                if self.job:
+                    self.job.take_done(secs)
+                self.log(f"  ✓ {out.name} ({secs:.1f} dtk)")
+                yield out
+
+    def iter_synthesize(self, voice: str, expression: str, text: str, takes: int = 2, steps: int = 20,
+                        out_dir: Path | None = None, prefix: str = "", label: str | None = None) -> Iterator[Path]:
+        if self.synthesizer is None:
+            raise RuntimeError("No synthesizer loaded")
+        ref = self.library.voices[voice][expression]
+        stem = f"{prefix}{slugify(label or voice)}-{expression}_{slugify(text, 28) or 'vo'}"
+        yield from self._iter_render(lambda raw: self.synthesizer(text, ref.wav, ref.transcript, int(steps), raw),
+                                     takes, out_dir or self._today() / "single", stem,
+                                     f"{label or voice} ({voice}/{expression}): {text[:60]}")
+
+    def synthesize(self, *args, **kwargs) -> list[Path]:
+        return list(self.iter_synthesize(*args, **kwargs))
+
+    def iter_single(self, voice: str, expression: str, text: str, takes: int = 2, steps: int = 20) -> Iterator[Path]:
+        with self._job("Satu kalimat", takes):
+            yield from self.iter_synthesize(voice, expression, text.strip(), takes, steps,
+                                            prefix=dt.datetime.now().strftime("%H%M%S_"))
+
+    def synthesize_single(self, voice: str, expression: str, text: str, takes: int = 2, steps: int = 20) -> list[Path]:
+        return list(self.iter_single(voice, expression, text, takes, steps))
 
     # ---- voice design --------------------------------------------------------------------
     def can_design(self) -> bool:
         return callable(getattr(self.synthesizer, "design", None))
 
-    def design_voice(self, description: str, text: str, takes: int = 2, steps: int = 20) -> list[Path]:
-        """Create takes of `text` spoken by a new voice described in `description`."""
+    def iter_design(self, description: str, text: str, takes: int = 2, steps: int = 20) -> Iterator[Path]:
+        """Yield takes of `text` spoken by a new voice described in `description`."""
         description, text = description.strip(), text.strip()
         if not description or not text:
             raise ValueError("Deskripsi suara dan kalimat wajib diisi.")
@@ -169,11 +262,14 @@ class Studio:
         out_dir = self._today() / "design"
         out_dir.mkdir(parents=True, exist_ok=True)
         stem = f"{dt.datetime.now():%H%M%S}_{slugify(description, 32) or 'voice'}"
-        outputs = self._render(lambda raw: self.synthesizer.design(description, text, int(steps), raw),
-                               takes, out_dir, stem)
         (out_dir / f"{stem}.json").write_text(
             json.dumps({"description": description, "text": text}, ensure_ascii=False, indent=2), encoding="utf-8")
-        return outputs
+        with self._job("Desain suara", takes):
+            yield from self._iter_render(lambda raw: self.synthesizer.design(description, text, int(steps), raw),
+                                         takes, out_dir, stem, f"desain: {description[:60]}")
+
+    def design_voice(self, description: str, text: str, takes: int = 2, steps: int = 20) -> list[Path]:
+        return list(self.iter_design(description, text, takes, steps))
 
     def save_design(self, take: str | Path, voice: str, expression: str, description: str, text: str) -> Path:
         """Store a designed take as a reference: voices/<voice>/<expression>.wav + .txt (+ .design.json)."""
@@ -183,15 +279,13 @@ class Studio:
                                    ensure_ascii=False, indent=2), encoding="utf-8")
         return vdir
 
-    def synthesize_single(self, voice: str, expression: str, text: str, takes: int = 2, steps: int = 20) -> list[Path]:
-        prefix = dt.datetime.now().strftime("%H%M%S_")
-        return self.synthesize(voice, expression, text.strip(), takes, steps, prefix=prefix)
-
+    # ---- scripts -------------------------------------------------------------------------
     def parse(self, script: str, default_voice: str) -> list[Line]:
         return parse_script(script, default_voice, self.library.voices)
 
-    def run_script(self, script: str, default_voice: str, takes: int = 2, steps: int = 20,
-                   track: Callable[[Iterable], Iterable] = lambda it: it) -> ScriptResult:
+    def iter_script(self, script: str, default_voice: str, takes: int = 2,
+                    steps: int = 20) -> Iterator[tuple[str, ScriptResult]]:
+        """Yield ("take", partial_result) after every take, then ("done" | "stopped", final_result)."""
         lines = self.parse(script, default_voice)
         if not lines:
             raise ValueError("Naskah kosong.")
@@ -202,14 +296,32 @@ class Studio:
         run_dir = self._today() / dt.datetime.now().strftime("script-%H%M%S")
         run_dir.mkdir(parents=True, exist_ok=True)
         (run_dir / "script.txt").write_text(script, encoding="utf-8")
-        files, log = [], []
-        for i, ln in enumerate(track(lines), start=1):
-            expr, warning = self.resolve_expression(ln.voice, ln.expression)
-            files += self.synthesize(ln.voice, expr, ln.text, takes, steps, run_dir,
-                                     prefix=f"{i:03d}_", label=ln.character)
-            log.append(f"{i:03d} {ln.character} ({ln.voice}/{expr}) {ln.text}" + (f"   ⚠️ {warning}" if warning else ""))
-        archive = run_dir / "all-takes.zip"
-        with zipfile.ZipFile(archive, "w") as zf:
-            for f in files:
+        result = ScriptResult(run_dir, [], [], run_dir / "all-takes.zip")
+        state = "done"
+        try:
+            with self._job(f"Naskah {len(lines)} baris", len(lines) * int(takes)):
+                for i, ln in enumerate(lines, start=1):
+                    expr, warning = self.resolve_expression(ln.voice, ln.expression)
+                    result.log.append(f"{i:03d} {ln.character} ({ln.voice}/{expr}) {ln.text}"
+                                      + (f"   ⚠️ {warning}" if warning else ""))
+                    for path in self.iter_synthesize(ln.voice, expr, ln.text, takes, steps, run_dir,
+                                                     prefix=f"{i:03d}_", label=ln.character):
+                        result.files.append(path)
+                        yield "take", result
+        except Stopped:
+            state = "stopped"
+        with zipfile.ZipFile(result.archive, "w") as zf:
+            for f in result.files:
                 zf.write(f, f.name)
-        return ScriptResult(run_dir, files, log, archive)
+        yield state, result
+
+    def run_script(self, script: str, default_voice: str, takes: int = 2, steps: int = 20) -> ScriptResult:
+        result = None
+        for _, result in self.iter_script(script, default_voice, takes, steps):
+            pass
+        return result
+
+
+def _fmt_secs(secs: float) -> str:
+    secs = int(round(secs))
+    return f"{secs // 60}:{secs % 60:02d}"

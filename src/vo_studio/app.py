@@ -3,7 +3,12 @@ from __future__ import annotations
 
 import gradio as gr
 
-from .studio import Studio
+from .studio import Stopped, Studio
+
+GPU = dict(concurrency_id="gpu", concurrency_limit=1)   # one shared queue for everything that uses the model
+BUSY_HELP = ("Semua tab/perangkat memakai **satu model & satu antrean**. Kalau tombol terasa \"menunggu\", "
+             "berarti ada proses lain yang sedang jalan (cek status di atas). Pakai satu tab saja. "
+             "⏹ Stop berhenti setelah take yang sedang jalan selesai.")
 
 NEW_VOICE = "(suara baru)"
 DESIGN_TEXT = (
@@ -45,20 +50,33 @@ def build_app(studio: Studio) -> gr.Blocks:
         return (gr.Dropdown(choices=names, value=first), expr_dropdown(first), gr.Dropdown(choices=names, value=first),
                 gr.Dropdown(choices=names + [NEW_VOICE], value=first), voices_table())
 
+    def pad3(outs):
+        return [outs[i] if i < len(outs) else None for i in range(3)]
+
     def on_single(voice, expression, text, takes, steps):
         if not voice or not expression or not (text or "").strip():
             raise gr.Error("Pilih suara, ekspresi, dan isi kalimat.")
-        outs = [str(p) for p in studio.synthesize_single(voice, expression, text, int(takes), int(steps))]
-        return [outs[i] if i < len(outs) else None for i in range(3)]
-
-    def on_script(script, default_voice, takes, steps, progress=gr.Progress()):
+        outs = []
         try:
-            res = studio.run_script(script or "", default_voice, int(takes), int(steps),
-                                    track=lambda it: progress.tqdm(list(it), desc="Generate"))
+            for path in studio.iter_single(voice, expression, text, int(takes), int(steps)):
+                outs.append(str(path))
+                yield pad3(outs)
+        except Stopped:
+            gr.Warning(f"Dihentikan. {len(outs)} versi sempat jadi.")
+            yield pad3(outs)
+
+    def on_script(script, default_voice, takes, steps):
+        try:
+            for state, res in studio.iter_script(script or "", default_voice, int(takes), int(steps)):
+                files = [str(f) for f in res.files]
+                latest = files[-1] if files else None
+                done = state != "take"
+                if state == "stopped":
+                    gr.Warning(f"Dihentikan. {len(files)} file sempat jadi (ada di zip).")
+                yield (str(res.archive) if done else None, gr.Dropdown(choices=files, value=latest), latest,
+                       "\n".join(res.log))
         except ValueError as e:
             raise gr.Error(str(e))
-        files = [str(f) for f in res.files]
-        return str(res.archive), gr.Dropdown(choices=files, value=files[0]), files[0], "\n".join(res.log)
 
     def on_add(voice_choice, new_voice, expression, audio_file, transcript, consent):
         voice = new_voice if voice_choice == NEW_VOICE else voice_choice
@@ -73,13 +91,26 @@ def build_app(studio: Studio) -> gr.Blocks:
         return f"✅ `{vdir.relative_to(studio.data_dir)}` tersimpan. Klik 🔄 Muat ulang."
 
     def on_design(description, text, takes, steps):
+        outs = []
+
+        def update():
+            choices = [f"v{i}" for i in range(1, len(outs) + 1)] or ["v1"]
+            return pad3(outs) + [list(outs), gr.Radio(choices=choices, value=choices[0])]
         try:
-            outs = [str(p) for p in studio.design_voice(description or "", text or "", int(takes), int(steps))]
+            for path in studio.iter_design(description or "", text or "", int(takes), int(steps)):
+                outs.append(str(path))
+                yield update()
         except ValueError as e:
             raise gr.Error(str(e))
-        choices = [f"v{i}" for i in range(1, len(outs) + 1)]
-        return ([outs[i] if i < len(outs) else None for i in range(3)]
-                + [outs, gr.Radio(choices=choices, value=choices[0])])
+        except Stopped:
+            gr.Warning(f"Dihentikan. {len(outs)} versi sempat jadi.")
+            yield update()
+
+    def on_stop():
+        studio.request_stop()
+
+    def on_tick():
+        return studio.status_text(), "\n".join(list(studio.log_lines)[-15:])
 
     def on_save_design(takes, pick, voice, expression, description, text):
         if not takes:
@@ -97,6 +128,12 @@ def build_app(studio: Studio) -> gr.Blocks:
     with gr.Blocks(title="VO Studio") as app:
         gr.Markdown("## 🎙️ VO Studio")
         with gr.Row():
+            status_md = gr.Markdown(studio.status_text())
+            stop_btn = gr.Button("⏹ Stop", variant="stop", scale=0)
+        with gr.Accordion("📜 Log proses", open=False):
+            log_box = gr.Textbox(show_label=False, lines=10, max_lines=15, interactive=False)
+            gr.Markdown(BUSY_HELP)
+        with gr.Row():
             steps = gr.Slider(10, 30, value=20, step=2, label="Ketelitian (10 cepat · 20 standar · 30 teliti)")
             refresh_btn = gr.Button("🔄 Muat ulang", scale=0)
         with gr.Tab("Satu kalimat"):
@@ -109,7 +146,7 @@ def build_app(studio: Studio) -> gr.Blocks:
             with gr.Row():
                 out_a, out_b, out_c = gr.Audio(label="v1"), gr.Audio(label="v2"), gr.Audio(label="v3")
             voice1.change(expr_dropdown, voice1, expr1)
-            go1.click(on_single, [voice1, expr1, text1, takes1, steps], [out_a, out_b, out_c])
+            ev_single = go1.click(on_single, [voice1, expr1, text1, takes1, steps], [out_a, out_b, out_c], **GPU)
         with gr.Tab("Naskah"):
             gr.Markdown(SCRIPT_HELP)
             script = gr.Textbox(label="Naskah", lines=12)
@@ -121,7 +158,8 @@ def build_app(studio: Studio) -> gr.Blocks:
             archive = gr.File(label="Download semua (zip)")
             pick = gr.Dropdown(label="Dengarkan file…", choices=[])
             preview = gr.Audio(label="Pratinjau")
-            go2.click(on_script, [script, default_voice, takes2, steps], [archive, pick, preview, log])
+            ev_script = go2.click(on_script, [script, default_voice, takes2, steps], [archive, pick, preview, log],
+                                  **GPU)
             pick.change(lambda f: f, pick, preview)
         with gr.Tab("Suara"):
             table = gr.Markdown(voices_table())
@@ -138,6 +176,7 @@ def build_app(studio: Studio) -> gr.Blocks:
             status = gr.Markdown()
             gr.Button("Simpan ke folder data").click(
                 on_add, [voice_add, new_voice, expr_add, audio_add, transcript_add, consent], [status])
+        gpu_events = [ev_single, ev_script]
         if studio.can_design():
             with gr.Tab("Desain suara"):
                 gr.Markdown(DESIGN_HELP)
@@ -155,10 +194,15 @@ def build_app(studio: Studio) -> gr.Blocks:
                     design_voice = gr.Textbox(label="Nama suara (mis. kakek)")
                     design_expr = gr.Textbox(label="Ekspresi", value="netral")
                 design_status = gr.Markdown()
-                go3.click(on_design, [description, design_text, takes3, steps],
-                          [d_a, d_b, d_c, design_takes, design_pick])
+                ev_design = go3.click(on_design, [description, design_text, takes3, steps],
+                                      [d_a, d_b, d_c, design_takes, design_pick], **GPU)
+                gpu_events.append(ev_design)
                 gr.Button("Simpan sebagai suara").click(
                     on_save_design, [design_takes, design_pick, design_voice, design_expr, description, design_text],
                     [design_status])
         refresh_btn.click(on_refresh, None, [voice1, expr1, default_voice, voice_add, table])
+        # Stop: flag the running job (any tab) and cancel this tab's pending/running events.
+        stop_btn.click(on_stop, None, None, cancels=gpu_events, queue=False)
+        # Status/log refresh bypasses the queue so it keeps updating while the GPU is busy.
+        gr.Timer(1.5).tick(on_tick, None, [status_md, log_box], queue=False, show_progress="hidden")
     return app

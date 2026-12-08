@@ -54,6 +54,11 @@ Untagged lines inherit the previous speaker and expression.
 ```
 If a voice lacks the requested expression, it falls back to `netral` → `hangat` → `datar` → first available, with a warning.
 
+## Status, log and Stop
+All tabs and devices share **one model and one queue**. The header shows what is running (job, take n/total, elapsed,
+ETA) and a live log; the same log is printed in the Colab cell. **⏹ Stop** ends the running job after the current take
+(partial results are kept, scripts still get a zip). For a hard reset, restart the Colab runtime.
+
 ## Voice design (fictional voices)
 The **Desain suara** tab creates a brand-new voice from a text description (VoxCPM2 voice design, no recording needed),
 e.g. `an old Indonesian man, hoarse slow voice, warm`. Generate a few takes, then save the best one as

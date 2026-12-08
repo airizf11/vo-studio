@@ -131,6 +131,35 @@ class TestStudio(unittest.TestCase):
         self.studio.synthesizer = lambda *a: None
         self.assertFalse(self.studio.can_design())
 
+    def test_stop_mid_script_keeps_partial_results(self):
+        studio = self.studio
+        original = self.synth.__call__
+
+        def stop_after_two(text, ref, transcript, steps, out):
+            original(text, ref, transcript, steps, out)
+            self.assertIn("Sibuk", studio.status_text())
+            if len([c for c in self.synth.calls if c[0] != "design"]) == 2:
+                studio.request_stop()
+
+        studio.synthesizer = stop_after_two
+        events = list(studio.iter_script("[andi/netral] a.\n[andi/sedih] b.\n[andi/netral] c.", "andi", takes=2))
+        state, result = events[-1]
+        self.assertEqual(state, "stopped")
+        self.assertEqual(len(result.files), 2)          # current take finished, nothing after it
+        self.assertEqual(len(zipfile.ZipFile(result.archive).namelist()), 2)
+        self.assertIsNone(studio.job)
+        self.assertIn("🟢", studio.status_text())
+        self.assertTrue(any("dihentikan" in ln for ln in studio.log_lines))
+        # next job runs normally (stop flag was cleared)
+        self.assertEqual(len(studio.synthesize_single("andi", "netral", "lagi", takes=1)), 1)
+
+    def test_progress_eta(self):
+        from vo_studio.studio import JobStatus
+        job = JobStatus("x", 4)
+        self.assertIsNone(job.eta())
+        job.take_done(2.0); job.take_done(4.0)
+        self.assertEqual(job.eta(), 6.0)
+
     def test_add_reference(self):
         src = Path(self.tmp.name) / "upload.wav"; make_tone(src)
         self.studio.add_reference("Bapak Tua", "Netral", src, " halo pak ")
