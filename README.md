@@ -54,6 +54,13 @@ Untagged lines inherit the previous speaker and expression.
 ```
 If a voice lacks the requested expression, it falls back to `netral` → `hangat` → `datar` → first available, with a warning.
 
+## Voice design (fictional voices)
+The **Desain suara** tab creates a brand-new voice from a text description (VoxCPM2 voice design, no recording needed),
+e.g. `an old Indonesian man, hoarse slow voice, warm`. Generate a few takes, then save the best one as
+`voices/<name>/<expression>.wav + .txt` (the description is kept in `<expression>.design.json`).
+From then on the voice works like any other: cast it in scripts with `@Kakek = kakek`.
+Use it for fictional characters; don't describe or imitate specific real people.
+
 ## Tips for references (learned the hard way)
 - Keep **one emotion from start to end**; mixed energy gives a "half-hearted" clone.
 - Act ~20% stronger than natural; the model tends to flatten.

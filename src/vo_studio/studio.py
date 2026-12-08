@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import json
 import os
 import tempfile
 import zipfile
@@ -20,6 +21,9 @@ FALLBACK_EXPRESSIONS = ("netral", "hangat", "datar")
 class Synthesizer(Protocol):
     def __call__(self, text: str, reference_wav: Path, transcript: str, steps: int, out_wav: Path) -> None:
         """Generate `text` in the voice/style of `reference_wav` and write a WAV to `out_wav`."""
+
+    def design(self, description: str, text: str, steps: int, out_wav: Path) -> None:
+        """Optional: generate `text` in a brand-new voice described by `description` (no reference)."""
 
 
 @dataclass(frozen=True)
@@ -135,15 +139,49 @@ class Studio:
         out_dir = out_dir or self._today() / "single"
         out_dir.mkdir(parents=True, exist_ok=True)
         stem = f"{prefix}{slugify(label or voice)}-{expression}_{slugify(text, 28) or 'vo'}"
+        return self._render(lambda raw: self.synthesizer(text, ref.wav, ref.transcript, int(steps), raw),
+                            takes, out_dir, stem)
+
+    @staticmethod
+    def _render(generate: Callable[[Path], None], takes: int, out_dir: Path, stem: str) -> list[Path]:
+        """Run `generate(raw_wav)` once per take, post-process each into `out_dir/<stem>_v<n>.wav`."""
         outputs = []
         with tempfile.TemporaryDirectory() as tmp:
             for take in range(1, int(takes) + 1):
                 raw = Path(tmp) / "raw.wav"
-                self.synthesizer(text, ref.wav, ref.transcript, int(steps), raw)
+                generate(raw)
                 out = out_dir / f"{stem}_v{take}.wav"
                 audio.postprocess(raw, out)
                 outputs.append(out)
         return outputs
+
+    # ---- voice design --------------------------------------------------------------------
+    def can_design(self) -> bool:
+        return callable(getattr(self.synthesizer, "design", None))
+
+    def design_voice(self, description: str, text: str, takes: int = 2, steps: int = 20) -> list[Path]:
+        """Create takes of `text` spoken by a new voice described in `description`."""
+        description, text = description.strip(), text.strip()
+        if not description or not text:
+            raise ValueError("Deskripsi suara dan kalimat wajib diisi.")
+        if not self.can_design():
+            raise RuntimeError("Synthesizer does not support voice design")
+        out_dir = self._today() / "design"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        stem = f"{dt.datetime.now():%H%M%S}_{slugify(description, 32) or 'voice'}"
+        outputs = self._render(lambda raw: self.synthesizer.design(description, text, int(steps), raw),
+                               takes, out_dir, stem)
+        (out_dir / f"{stem}.json").write_text(
+            json.dumps({"description": description, "text": text}, ensure_ascii=False, indent=2), encoding="utf-8")
+        return outputs
+
+    def save_design(self, take: str | Path, voice: str, expression: str, description: str, text: str) -> Path:
+        """Store a designed take as a reference: voices/<voice>/<expression>.wav + .txt (+ .design.json)."""
+        vdir = self.add_reference(voice, expression or "netral", take, text)
+        meta = vdir / f"{slugify(expression or 'netral')}.design.json"
+        meta.write_text(json.dumps({"description": description.strip(), "text": text.strip()},
+                                   ensure_ascii=False, indent=2), encoding="utf-8")
+        return vdir
 
     def synthesize_single(self, voice: str, expression: str, text: str, takes: int = 2, steps: int = 20) -> list[Path]:
         prefix = dt.datetime.now().strftime("%H%M%S_")

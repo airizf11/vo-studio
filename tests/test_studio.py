@@ -27,6 +27,10 @@ class FakeSynth:
         self.calls.append((text, Path(reference_wav).name, transcript, steps))
         make_tone(Path(out_wav), 0.5)
 
+    def design(self, description, text, steps, out_wav):
+        self.calls.append(("design", description, text, steps))
+        make_tone(Path(out_wav), 0.5)
+
 
 class TestText(unittest.TestCase):
     def test_slugify(self):
@@ -107,6 +111,25 @@ class TestStudio(unittest.TestCase):
     def test_unknown_voice(self):
         with self.assertRaises(ValueError):
             self.studio.run_script("[budi/netral] Halo.", "andi")
+
+    def test_design_and_save(self):
+        self.assertTrue(self.studio.can_design())
+        takes = self.studio.design_voice("an old man, hoarse voice", "Dulu kampung ini sepi.", takes=3)
+        self.assertEqual(len(takes), 3)
+        self.assertTrue(all(t.exists() and t.parent.name == "design" for t in takes))
+        self.assertEqual(self.synth.calls[-1], ("design", "an old man, hoarse voice", "Dulu kampung ini sepi.", 20))
+        self.assertEqual(len(list(takes[0].parent.glob("*.json"))), 1)
+        self.studio.save_design(takes[1], "Kakek", "", "an old man, hoarse voice", "Dulu kampung ini sepi.")
+        lib = self.studio.refresh()
+        self.assertEqual(lib.voices["kakek"]["netral"].transcript, "Dulu kampung ini sepi.")
+        self.assertTrue((self.data / "voices/kakek/netral.design.json").exists())
+        self.assertNotIn("kakek/netral.design", lib.pending)
+
+    def test_design_requires_input_and_support(self):
+        with self.assertRaises(ValueError):
+            self.studio.design_voice("", "teks")
+        self.studio.synthesizer = lambda *a: None
+        self.assertFalse(self.studio.can_design())
 
     def test_add_reference(self):
         src = Path(self.tmp.name) / "upload.wav"; make_tone(src)

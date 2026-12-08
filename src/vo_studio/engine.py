@@ -40,3 +40,12 @@ class VoxCPMSynthesizer:
         wav = self.model.generate(text=text, reference_wav_path=str(reference_wav), prompt_wav_path=str(reference_wav),
                                   prompt_text=transcript, cfg_value=self.cfg_value, inference_timesteps=int(steps))
         sf.write(str(out_wav), wav, self.sample_rate)
+
+    def design(self, description: str, text: str, steps: int, out_wav: Path) -> None:
+        """Voice design: VoxCPM2 reads a leading '(description)' as the voice to create."""
+        import soundfile as sf
+
+        description = description.replace("(", " ").replace(")", " ").strip()
+        wav = self.model.generate(text=f"({description}){text}", cfg_value=self.cfg_value,
+                                  inference_timesteps=int(steps))
+        sf.write(str(out_wav), wav, self.sample_rate)
