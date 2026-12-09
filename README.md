@@ -54,6 +54,25 @@ Untagged lines inherit the previous speaker and expression.
 ```
 If a voice lacks the requested expression, it falls back to `netral` → `hangat` → `datar` → first available, with a warning.
 
+## Startup and model loading
+The web UI starts immediately; the model loads **in the background** and the header shows `⏳ Memuat model…` until it is
+ready. Clicking Generate earlier simply waits for it. With `vo-studio --lazy` the model loads only on the first Generate
+(saves RAM/VRAM on shared machines). Adding voices and writing scripts never need the model.
+
+## Mixdown, subtitles and word timestamps
+After a script run, **v1 of every line** is joined into `mix.wav` with a configurable gap, plus:
+- `mix.srt`: one cue per line, timings exact to the sample (no model involved);
+- `mix.json`: timeline for editors or other AI tools (line, character, voice, expression, take, start/end).
+
+Pick other takes without re-generating: `3=2, 7=3` → **Gabung ulang**.
+
+Tick **Timestamp per kata** (script or single line) to also get `*.words.srt` (one cue per word), `*.captions.srt`
+(short phrases for social video) and word timings in the JSON. This uses CTC forced alignment of the known text
+([MahmoudAshraf/mms-300m-1130-forced-aligner](https://huggingface.co/MahmoudAshraf/mms-300m-1130-forced-aligner),
+~1.2 GB, downloaded on first use; torch/transformers already come with voxcpm). Because the text is known, there are
+no misheard words; word starts typically land within a few tens of milliseconds. Numbers written as digits can't be
+aligned and are spread over the gap between neighbours, so spell them out (`lima belas ribu`).
+
 ## Status, log and Stop
 All tabs and devices share **one model and one queue**. The header shows what is running (job, take n/total, elapsed,
 ETA) and a live log; the same log is printed in the Colab cell. **⏹ Stop** ends the running job after the current take
@@ -75,7 +94,8 @@ Use it for fictional characters; don't describe or imitate specific real people.
 
 ## Project layout
 ```
-src/vo_studio/     package: studio.py (core, model-agnostic), engine.py (VoxCPM2), app.py (Gradio), cli.py
+src/vo_studio/     package: studio.py (core, model-agnostic), engine.py (VoxCPM2), app.py (Gradio), cli.py,
+                   captions.py (mixdown + SRT/JSON), align.py (word timestamps)
 tests/             python3 -m unittest discover -s tests   (needs only ffmpeg)
 notebooks/         colab.ipynb (Colab launcher)
 scripts/           notebook generators (python3 scripts/build_colab.py)

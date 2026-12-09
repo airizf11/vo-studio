@@ -12,6 +12,7 @@ requires-python = ">=3.10"
 dependencies = [
     "voxcpm",
     "soundfile",
+    "numpy",
     "gradio>=4.44",
 ]
 

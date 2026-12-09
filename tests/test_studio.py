@@ -32,6 +32,20 @@ class FakeSynth:
         make_tone(Path(out_wav), 0.5)
 
 
+class FakeAligner:
+    """Spreads words evenly over the take (enough to test plumbing)."""
+    _model = object()
+
+    def __init__(self):
+        self.calls = 0
+
+    def align(self, wav, text):
+        from vo_studio.align import proportional_words
+        from vo_studio.audio import read_mono
+        self.calls += 1
+        return proportional_words(text.split(), len(read_mono(Path(wav), 16000)) / 16000)
+
+
 class TestText(unittest.TestCase):
     def test_slugify(self):
         self.assertEqual(slugify("Bapak Tua"), "bapak-tua")
@@ -65,7 +79,7 @@ class TestScript(unittest.TestCase):
                                  Line("dinda", "dinda", "ceria", "Yey.")])
 
 
-class TestStudio(unittest.TestCase):
+class StudioCase(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         root = Path(self.tmp.name)
@@ -83,6 +97,8 @@ class TestStudio(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
+
+class TestStudio(StudioCase):
     def test_scan(self):
         lib = self.studio.library
         self.assertEqual(set(lib.voices), {"andi", "dinda"})
@@ -105,7 +121,9 @@ class TestStudio(unittest.TestCase):
         self.assertTrue(res.files[0].name.startswith("001_sari-ceria_halo_v1"))
         self.assertIn("⚠️", res.log[2])
         self.assertEqual((res.run_dir / "script.txt").read_text().splitlines()[0], "@Sari = dinda")
-        self.assertEqual(len(zipfile.ZipFile(res.archive).namelist()), 6)
+        names = zipfile.ZipFile(res.archive).namelist()
+        self.assertEqual(len([n for n in names if n[:3].isdigit()]), 6)
+        self.assertIn("script.txt", names)
         self.assertEqual(self.synth.calls[2], ("Hiks.", "andi__sedih.wav", "sedih transcript", 20))
 
     def test_unknown_voice(self):
@@ -146,7 +164,9 @@ class TestStudio(unittest.TestCase):
         state, result = events[-1]
         self.assertEqual(state, "stopped")
         self.assertEqual(len(result.files), 2)          # current take finished, nothing after it
-        self.assertEqual(len(zipfile.ZipFile(result.archive).namelist()), 2)
+        names = zipfile.ZipFile(result.archive).namelist()
+        self.assertEqual(len([n for n in names if n[:3].isdigit()]), 2)
+        self.assertIn("mix.wav", names)                  # partial mix of the finished line
         self.assertIsNone(studio.job)
         self.assertIn("🟢", studio.status_text())
         self.assertTrue(any("dihentikan" in ln for ln in studio.log_lines))
@@ -165,6 +185,93 @@ class TestStudio(unittest.TestCase):
         self.studio.add_reference("Bapak Tua", "Netral", src, " halo pak ")
         self.studio.refresh()
         self.assertEqual(self.studio.library.voices["bapak-tua"]["netral"].transcript, "halo pak")
+
+
+class TestAlign(unittest.TestCase):
+    def test_ctc_align_finds_token_frames(self):
+        import numpy as np
+        from vo_studio.align import ctc_align, words_from_spans
+        # vocab: 0 blank, 1 'a', 2 'b'. Frames: blank a a blank blank a b b blank
+        path = [0, 1, 1, 0, 0, 1, 2, 2, 0]
+        lp = np.full((len(path), 3), np.log(0.05))
+        for t, k in enumerate(path):
+            lp[t, k] = np.log(0.9)
+        spans = ctc_align(lp, [1, 1, 2])       # "a" "ab": repeated 'a' needs the blank in between
+        self.assertEqual(spans, [(1, 2), (5, 5), (6, 7)])
+        words = words_from_spans(["A,", "ab", "12"], [1, 2, 0], spans, 0.02, 0.2)
+        self.assertEqual([(w.text, w.start, w.end) for w in words],
+                         [("A,", 0.02, 0.06), ("ab", 0.1, 0.16), ("12", 0.16, 0.2)])
+        self.assertIsNone(ctc_align(lp[:2], [1, 1, 2]))        # too few frames for the text
+
+    def test_srt_and_phrases(self):
+        from vo_studio.align import Word
+        from vo_studio.captions import phrases, srt_time, to_srt
+        self.assertEqual(srt_time(3725.0456), "01:02:05,046")
+        ws = [Word("Halo,", 0, 0.4), Word("apa", 0.5, 0.7), Word("kabar", 0.7, 1.0), Word("kamu?", 1.0, 1.4)]
+        self.assertEqual(phrases(ws), [(0, 0.4, "Halo,"), (0.5, 1.4, "apa kabar kamu?")])
+        self.assertTrue(to_srt([(0, 1.5, "hai")]).startswith("1\n00:00:00,000 --> 00:00:01,500\nhai\n"))
+
+    def test_parse_picks(self):
+        from vo_studio.studio import parse_picks
+        self.assertEqual(parse_picks("3=2, 7:3 9v1"), {3: 2, 7: 3, 9: 1})
+        self.assertEqual(parse_picks(""), {})
+        with self.assertRaises(ValueError):
+            parse_picks("tiga=dua")
+
+
+class TestLazyAndMix(StudioCase):
+    def test_lazy_synth_loads_once_and_reports_state(self):
+        from vo_studio.studio import LazySynthesizer
+        loads = []
+        lazy = LazySynthesizer(lambda: loads.append(1) or self.synth)
+        self.studio.synthesizer = lazy
+        lazy.log = self.studio.log
+        self.assertIn("belum dimuat", self.studio.status_text())
+        self.assertTrue(self.studio.can_design())
+        self.studio.synthesize_single("andi", "netral", "satu", takes=2)
+        self.assertEqual(loads, [1])
+        self.assertIn("🟢", self.studio.status_text())
+        failing = LazySynthesizer(lambda: 1 / 0)
+        failing.log = self.studio.log
+        self.studio.synthesizer = failing
+        with self.assertRaises(ZeroDivisionError):
+            self.studio.synthesize_single("andi", "netral", "dua", takes=1)
+        self.assertIn("gagal", self.studio.status_text())
+
+    def test_script_mix_timeline_and_remix(self):
+        import json
+        res = self.studio.run_script("[andi/netral] Halo semua.\n[dinda/ceria] Hai juga!", "andi", takes=2,
+                                     gap_ms=500)
+        mix = res.mix
+        tl = json.loads(mix.timeline.read_text())
+        a, b = tl["lines"]
+        self.assertEqual((a["start"], b["start"]), (0.0, round(a["end"] + 0.5, 3)))
+        self.assertAlmostEqual(tl["duration"], b["end"], places=2)
+        self.assertTrue(a["take"].endswith("_v1.wav"))
+        self.assertIn("00:00:00,000 --> ", mix.srt.read_text())
+        self.assertIn("mix.wav", zipfile.ZipFile(res.archive).namelist())
+        self.assertIsNone(mix.words_srt)
+
+        aligner = FakeAligner()
+        self.studio._aligner = aligner
+        mix2 = self.studio.remix(res.run_dir, {2: 2, 1: 3}, gap_ms=0, words=True)
+        tl2 = json.loads(mix2.timeline.read_text())
+        self.assertTrue(tl2["lines"][1]["take"].endswith("_v2.wav"))
+        self.assertTrue(tl2["lines"][0]["take"].endswith("_v1.wav"))     # v3 missing → v1
+        self.assertEqual([w["text"] for w in tl2["lines"][1]["words"]], ["Hai", "juga!"])
+        self.assertGreaterEqual(tl2["lines"][1]["words"][0]["start"], tl2["lines"][1]["start"])
+        self.assertIn("Hai juga!", mix2.captions_srt.read_text())
+        self.assertEqual(aligner.calls, 2)
+        self.studio.remix(res.run_dir, {}, words=False)
+        self.assertFalse(mix2.words_srt.exists())                         # stale word captions removed
+
+    def test_single_with_word_captions(self):
+        self.studio._aligner = FakeAligner()
+        take = self.studio.synthesize_single("andi", "netral", "Halo dunia", takes=1, words=True)[0]
+        stem = take.with_suffix("")
+        for suffix in (".words.srt", ".captions.srt"):
+            self.assertTrue(stem.with_name(stem.name + suffix).exists())
+        self.assertTrue(stem.with_suffix(".json").exists())
 
 
 if __name__ == "__main__":

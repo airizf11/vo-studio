@@ -1,9 +1,11 @@
 """Gradio web UI (labels in Indonesian)."""
 from __future__ import annotations
 
+from pathlib import Path
+
 import gradio as gr
 
-from .studio import Stopped, Studio
+from .studio import Stopped, Studio, parse_picks
 
 GPU = dict(concurrency_id="gpu", concurrency_limit=1)   # one shared queue for everything that uses the model
 BUSY_HELP = ("Semua tab/perangkat memakai **satu model & satu antrean**. Kalau tombol terasa \"menunggu\", "
@@ -23,6 +25,10 @@ DESIGN_HELP = (
     "- Hasil desain bersifat gacha: buat beberapa versi, simpan yang paling pas.\n"
     "- Jangan mendeskripsikan atau meniru orang nyata tertentu."
 )
+WORDS_LABEL = "Timestamp per kata (.srt + .json) · pertama kali download model ±1,2 GB"
+MIX_HELP = ("Setelah selesai, **v1 tiap baris** otomatis digabung jadi satu audio + `mix.srt` (per baris) + "
+            "`mix.json` (timeline untuk editor/AI). Mau pakai versi lain? Isi mis. `3=2, 7=3` (baris 3 pakai v2, "
+            "baris 7 pakai v3) lalu **Gabung ulang**. Tidak perlu generate lagi.")
 SCRIPT_HELP = (
     "`@Tokoh = suara` · `[Tokoh/ekspresi] kalimat` · `[ekspresi] kalimat` · baris tanpa tag ikut sebelumnya.\n"
     "```\n@Sari = dinda\n@Raka = andi\n[Sari/sedih] Aku nggak nyangka kamu tega.\n[Raka/marah] Kamu yang mulai duluan!\n```"
@@ -53,30 +59,53 @@ def build_app(studio: Studio) -> gr.Blocks:
     def pad3(outs):
         return [outs[i] if i < len(outs) else None for i in range(3)]
 
-    def on_single(voice, expression, text, takes, steps):
+    def caption_files(path):
+        stem = Path(path).with_suffix("")
+        cands = [stem.with_name(stem.name + ".captions.srt"), stem.with_name(stem.name + ".words.srt"),
+                 stem.with_suffix(".json")]
+        return [str(c) for c in cands if c.exists()]
+
+    def on_single(voice, expression, text, takes, steps, words):
         if not voice or not expression or not (text or "").strip():
             raise gr.Error("Pilih suara, ekspresi, dan isi kalimat.")
-        outs = []
+        outs, caps = [], []
         try:
-            for path in studio.iter_single(voice, expression, text, int(takes), int(steps)):
+            for path in studio.iter_single(voice, expression, text, int(takes), int(steps), bool(words)):
                 outs.append(str(path))
-                yield pad3(outs)
+                caps += caption_files(path)
+                yield pad3(outs) + [caps or None]
         except Stopped:
             gr.Warning(f"Dihentikan. {len(outs)} versi sempat jadi.")
-            yield pad3(outs)
+            yield pad3(outs) + [caps or None]
 
-    def on_script(script, default_voice, takes, steps):
+    def mix_outputs(mix):
+        if mix is None:
+            return None, None
+        return str(mix.wav), [str(f) for f in mix.files() if f != mix.wav]
+
+    def on_script(script, default_voice, takes, steps, gap_ms, words):
         try:
-            for state, res in studio.iter_script(script or "", default_voice, int(takes), int(steps)):
+            for state, res in studio.iter_script(script or "", default_voice, int(takes), int(steps), int(gap_ms),
+                                                 bool(words)):
                 files = [str(f) for f in res.files]
                 latest = files[-1] if files else None
                 done = state != "take"
                 if state == "stopped":
                     gr.Warning(f"Dihentikan. {len(files)} file sempat jadi (ada di zip).")
+                mix_wav, mix_files = mix_outputs(res.mix) if done else (None, None)
                 yield (str(res.archive) if done else None, gr.Dropdown(choices=files, value=latest), latest,
-                       "\n".join(res.log))
+                       "\n".join(res.log), mix_wav, mix_files, str(res.run_dir))
         except ValueError as e:
             raise gr.Error(str(e))
+
+    def on_remix(run_dir, picks, gap_ms, words):
+        if not run_dir:
+            raise gr.Error("Generate naskah dulu.")
+        try:
+            mix = studio.remix(run_dir, parse_picks(picks), int(gap_ms), bool(words))
+        except ValueError as e:
+            raise gr.Error(str(e))
+        return mix_outputs(mix)
 
     def on_add(voice_choice, new_voice, expression, audio_file, transcript, consent):
         voice = new_voice if voice_choice == NEW_VOICE else voice_choice
@@ -141,25 +170,40 @@ def build_app(studio: Studio) -> gr.Blocks:
                 voice1 = gr.Dropdown(names, value=first, label="Suara")
                 expr1 = gr.Dropdown(first_exprs, value=first_exprs[0] if first_exprs else None, label="Ekspresi")
             text1 = gr.Textbox(label="Kalimat", lines=3)
-            takes1 = gr.Slider(1, 3, value=2, step=1, label="Jumlah versi (gacha)")
+            with gr.Row():
+                takes1 = gr.Slider(1, 3, value=2, step=1, label="Jumlah versi (gacha)")
+                words1 = gr.Checkbox(label=WORDS_LABEL)
             go1 = gr.Button("Generate", variant="primary")
             with gr.Row():
                 out_a, out_b, out_c = gr.Audio(label="v1"), gr.Audio(label="v2"), gr.Audio(label="v3")
+            caps1 = gr.Files(label="Caption: .captions.srt (frasa pendek) · .words.srt (per kata) · .json")
             voice1.change(expr_dropdown, voice1, expr1)
-            ev_single = go1.click(on_single, [voice1, expr1, text1, takes1, steps], [out_a, out_b, out_c], **GPU)
+            ev_single = go1.click(on_single, [voice1, expr1, text1, takes1, steps, words1],
+                                  [out_a, out_b, out_c, caps1], **GPU)
         with gr.Tab("Naskah"):
             gr.Markdown(SCRIPT_HELP)
             script = gr.Textbox(label="Naskah", lines=12)
             with gr.Row():
                 default_voice = gr.Dropdown(names, value=first, label="Suara default (sebelum ada tag)")
                 takes2 = gr.Slider(1, 3, value=2, step=1, label="Versi per baris")
+            with gr.Row():
+                gap = gr.Slider(0, 1500, value=300, step=50, label="Jeda antar baris (ms)")
+                words2 = gr.Checkbox(label=WORDS_LABEL)
             go2 = gr.Button("Generate naskah", variant="primary")
             log = gr.Textbox(label="Daftar", lines=8)
             archive = gr.File(label="Download semua (zip)")
             pick = gr.Dropdown(label="Dengarkan file…", choices=[])
             preview = gr.Audio(label="Pratinjau")
-            ev_script = go2.click(on_script, [script, default_voice, takes2, steps], [archive, pick, preview, log],
-                                  **GPU)
+            gr.Markdown("### 🎬 Hasil gabungan\n" + MIX_HELP)
+            mix_audio = gr.Audio(label="Gabungan")
+            mix_files = gr.Files(label="SRT / JSON")
+            run_dir = gr.State("")
+            with gr.Row():
+                picks = gr.Textbox(label="Ganti versi per baris", placeholder="3=2, 7=3")
+                remix_btn = gr.Button("🎬 Gabung ulang", scale=0)
+            ev_script = go2.click(on_script, [script, default_voice, takes2, steps, gap, words2],
+                                  [archive, pick, preview, log, mix_audio, mix_files, run_dir], **GPU)
+            remix_btn.click(on_remix, [run_dir, picks, gap, words2], [mix_audio, mix_files], **GPU)
             pick.change(lambda f: f, pick, preview)
         with gr.Tab("Suara"):
             table = gr.Markdown(voices_table())

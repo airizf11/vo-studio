@@ -4,6 +4,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 import os
+import re
 import tempfile
 import threading
 import time
@@ -14,7 +15,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Iterator, Protocol
 
-from . import audio
+from . import audio, captions
+from .captions import MixResult, Segment
 from .script import Line, parse_script
 from .textutil import slugify
 
@@ -42,6 +44,52 @@ class Library:
     voices: dict[str, dict[str, Reference]] = field(default_factory=dict)
     missing_transcript: list[str] = field(default_factory=list)   # audio without .txt
     pending: list[str] = field(default_factory=list)              # .txt without audio (not recorded yet)
+
+
+class LazySynthesizer:
+    """Wraps a synthesizer factory: the model loads in the background (`start_background`) or on first use.
+
+    While loading, `state` is "loading"; generation calls simply wait for the load to finish."""
+
+    def __init__(self, factory: Callable[[], Synthesizer], supports_design: bool = True):
+        self._factory = factory
+        self._synth: Synthesizer | None = None
+        self._lock = threading.Lock()
+        self.state = "idle"            # idle | loading | ready | error
+        self.error = ""
+        self.load_started = 0.0
+        self.log: Callable[[str], None] = print
+        if not supports_design:
+            self.design = None
+
+    def load(self) -> Synthesizer:
+        with self._lock:
+            if self._synth is None:
+                self.state, self.error, self.load_started = "loading", "", time.monotonic()
+                self.log("⏳ Memuat model (sekali saja)…")
+                try:
+                    self._synth = self._factory()
+                except Exception as e:
+                    self.state, self.error = "error", f"{type(e).__name__}: {e}"
+                    self.log(f"❌ Model gagal dimuat: {self.error}")
+                    raise
+                self.state = "ready"
+                self.log(f"✅ Model siap ({_fmt_secs(time.monotonic() - self.load_started)})")
+            return self._synth
+
+    def start_background(self) -> None:
+        def run():
+            try:
+                self.load()
+            except Exception:
+                pass            # state/error are shown in the UI; the next Generate retries
+        threading.Thread(target=run, name="model-warmup", daemon=True).start()
+
+    def __call__(self, *args, **kwargs):
+        return self.load()(*args, **kwargs)
+
+    def design(self, *args, **kwargs):
+        return self.load().design(*args, **kwargs)
 
 
 class Stopped(Exception):
@@ -76,6 +124,7 @@ class ScriptResult:
     files: list[Path]
     log: list[str]
     archive: Path
+    mix: MixResult | None = None
 
 
 def default_cache_dir() -> Path:
@@ -113,7 +162,7 @@ def scan_library(voices_dir: Path, cache_dir: Path) -> Library:
 
 class Studio:
     def __init__(self, data_dir: str | Path, synthesizer: Synthesizer | None = None,
-                 cache_dir: str | Path | None = None, default_voice: str | None = None):
+                 cache_dir: str | Path | None = None, default_voice: str | None = None, aligner=None):
         audio.require_ffmpeg()
         self.data_dir = Path(data_dir).expanduser().resolve()
         self.voices_dir = self.data_dir / "voices"
@@ -127,6 +176,9 @@ class Studio:
         self.job: JobStatus | None = None
         self.log_lines: deque[str] = deque(maxlen=200)
         self._stop = threading.Event()
+        self._aligner = aligner              # word aligner; created on first use if None
+        if isinstance(synthesizer, LazySynthesizer):
+            synthesizer.log = self.log
         self.refresh()
 
     # ---- library -------------------------------------------------------------------------
@@ -180,7 +232,7 @@ class Studio:
     def _job(self, name: str, total_takes: int):
         self._stop.clear()
         self.job = JobStatus(name, int(total_takes))
-        self.log(f"▶ {name} ({total_takes} take)")
+        self.log(f"▶ {name}" + (f" ({total_takes} take)" if total_takes else ""))
         try:
             yield self.job
             self.log(f"✅ {name} selesai dalam {_fmt_secs(self.job.elapsed())}")
@@ -194,13 +246,25 @@ class Studio:
             self.job = None
             self._stop.clear()
 
+    def model_status(self) -> str:
+        s = self.synthesizer
+        state = getattr(s, "state", "ready")
+        if state == "loading":
+            return f"⏳ **Memuat model…** {_fmt_secs(time.monotonic() - s.load_started)} (sekali saja, ±1–2 menit)"
+        if state == "idle":
+            return "⚪ **Model belum dimuat**, otomatis dimuat saat Generate pertama"
+        if state == "error":
+            return f"❌ **Model gagal dimuat:** {s.error} · klik Generate untuk coba lagi"
+        return ""
+
     def status_text(self) -> str:
         job = self.job
         if job is None:
-            return "🟢 **Siap**"
+            return self.model_status() or "🟢 **Siap**"
         eta = f" · sisa ±{_fmt_secs(job.eta())}" if job.eta() is not None else ""
         stopping = " · ⏳ menghentikan…" if self._stop.is_set() else ""
-        return (f"🔴 **Sibuk:** {job.name} · take {job.done}/{job.total} · {_fmt_secs(job.elapsed())} berjalan"
+        takes = f" · take {job.done}/{job.total}" if job.total else ""
+        return (f"🔴 **Sibuk:** {job.name}{takes} · {_fmt_secs(job.elapsed())} berjalan"
                 f"{eta}{stopping}\n\n{job.detail}")
 
     # ---- synthesis -----------------------------------------------------------------------
@@ -211,6 +275,10 @@ class Studio:
                      detail: str) -> Iterator[Path]:
         """Run `generate(raw_wav)` once per take; yield each post-processed `out_dir/<stem>_v<n>.wav`."""
         out_dir.mkdir(parents=True, exist_ok=True)
+        if getattr(self.synthesizer, "state", "ready") != "ready":
+            if self.job:
+                self.job.detail = "⏳ menunggu model selesai dimuat (sekali saja)…"
+            self.synthesizer.load()          # outside the take timer so the ETA stays honest
         with tempfile.TemporaryDirectory() as tmp:
             for take in range(1, int(takes) + 1):
                 self._check_stop()
@@ -240,13 +308,29 @@ class Studio:
     def synthesize(self, *args, **kwargs) -> list[Path]:
         return list(self.iter_synthesize(*args, **kwargs))
 
-    def iter_single(self, voice: str, expression: str, text: str, takes: int = 2, steps: int = 20) -> Iterator[Path]:
+    def iter_single(self, voice: str, expression: str, text: str, takes: int = 2, steps: int = 20,
+                    words: bool = False) -> Iterator[Path]:
+        """Yield each take. With `words`, also write `<take>.words.srt`, `.captions.srt` and `.json` next to it."""
         with self._job("Satu kalimat", takes):
-            yield from self.iter_synthesize(voice, expression, text.strip(), takes, steps,
-                                            prefix=dt.datetime.now().strftime("%H%M%S_"))
+            for path in self.iter_synthesize(voice, expression, text.strip(), takes, steps,
+                                             prefix=dt.datetime.now().strftime("%H%M%S_")):
+                if words:
+                    self.job.detail = f"timestamp per kata · {path.name}"
+                    captions.caption_take(path, text.strip(), self.aligner())
+                yield path
 
-    def synthesize_single(self, voice: str, expression: str, text: str, takes: int = 2, steps: int = 20) -> list[Path]:
-        return list(self.iter_single(voice, expression, text, takes, steps))
+    def synthesize_single(self, voice: str, expression: str, text: str, takes: int = 2, steps: int = 20,
+                          words: bool = False) -> list[Path]:
+        return list(self.iter_single(voice, expression, text, takes, steps, words))
+
+    # ---- timestamps ----------------------------------------------------------------------
+    def aligner(self):
+        if self._aligner is None:
+            from .align import WordAligner
+            self._aligner = WordAligner()
+        if getattr(self._aligner, "_model", True) is None:
+            self.log("⏳ Memuat model timestamp per kata (sekali saja, ±1,2 GB)…")
+        return self._aligner
 
     # ---- voice design --------------------------------------------------------------------
     def can_design(self) -> bool:
@@ -283,9 +367,10 @@ class Studio:
     def parse(self, script: str, default_voice: str) -> list[Line]:
         return parse_script(script, default_voice, self.library.voices)
 
-    def iter_script(self, script: str, default_voice: str, takes: int = 2,
-                    steps: int = 20) -> Iterator[tuple[str, ScriptResult]]:
-        """Yield ("take", partial_result) after every take, then ("done" | "stopped", final_result)."""
+    def iter_script(self, script: str, default_voice: str, takes: int = 2, steps: int = 20,
+                    gap_ms: int = 300, words: bool = False) -> Iterator[tuple[str, ScriptResult]]:
+        """Yield ("take", partial_result) after every take, then ("done" | "stopped", final_result).
+        The final result includes `mix`: v1 of every line joined into one WAV with SRT/JSON timings."""
         lines = self.parse(script, default_voice)
         if not lines:
             raise ValueError("Naskah kosong.")
@@ -297,6 +382,7 @@ class Studio:
         run_dir.mkdir(parents=True, exist_ok=True)
         (run_dir / "script.txt").write_text(script, encoding="utf-8")
         result = ScriptResult(run_dir, [], [], run_dir / "all-takes.zip")
+        meta = []
         state = "done"
         try:
             with self._job(f"Naskah {len(lines)} baris", len(lines) * int(takes)):
@@ -304,22 +390,81 @@ class Studio:
                     expr, warning = self.resolve_expression(ln.voice, ln.expression)
                     result.log.append(f"{i:03d} {ln.character} ({ln.voice}/{expr}) {ln.text}"
                                       + (f"   ⚠️ {warning}" if warning else ""))
+                    meta.append({"index": i, "character": ln.character, "voice": ln.voice, "expression": expr,
+                                 "text": ln.text})
+                    (run_dir / "lines.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2),
+                                                        encoding="utf-8")
                     for path in self.iter_synthesize(ln.voice, expr, ln.text, takes, steps, run_dir,
                                                      prefix=f"{i:03d}_", label=ln.character):
                         result.files.append(path)
                         yield "take", result
+                result.mix = self._mix(run_dir, {}, gap_ms, words)
         except Stopped:
             state = "stopped"
-        with zipfile.ZipFile(result.archive, "w") as zf:
-            for f in result.files:
-                zf.write(f, f.name)
+            result.mix = self._mix(run_dir, {}, gap_ms, False)      # quick partial mix, no word alignment
+        self._write_zip(run_dir, result.archive)
         yield state, result
 
-    def run_script(self, script: str, default_voice: str, takes: int = 2, steps: int = 20) -> ScriptResult:
+    def run_script(self, script: str, default_voice: str, takes: int = 2, steps: int = 20, gap_ms: int = 300,
+                   words: bool = False) -> ScriptResult:
         result = None
-        for _, result in self.iter_script(script, default_voice, takes, steps):
+        for _, result in self.iter_script(script, default_voice, takes, steps, gap_ms, words):
             pass
         return result
+
+    def remix(self, run_dir: str | Path, picks: dict[int, int] | None = None, gap_ms: int = 300,
+              words: bool = False) -> MixResult:
+        """Re-join a finished script with other takes (`{line: take}`), no GPU synthesis needed."""
+        run_dir = Path(run_dir)
+        if not (run_dir / "lines.json").exists():
+            raise ValueError("Folder naskah tidak dikenali (lines.json tidak ada).")
+        with self._job("Gabung ulang", 0):
+            mix = self._mix(run_dir, picks or {}, gap_ms, words)
+        self._write_zip(run_dir, run_dir / "all-takes.zip")
+        return mix
+
+    def _mix(self, run_dir: Path, picks: dict[int, int], gap_ms: int, words: bool) -> MixResult | None:
+        meta = json.loads((run_dir / "lines.json").read_text(encoding="utf-8")) if (run_dir / "lines.json").exists() else []
+        segments = []
+        for m in meta:
+            i = m["index"]
+            want = picks.get(i, 1)
+            take = next(iter(sorted(run_dir.glob(f"{i:03d}_*_v{want}.wav"))), None)
+            if take is None:
+                if i in picks:
+                    self.log(f"  ⚠️ baris {i} tidak punya v{want}, pakai v1")
+                take = next(iter(sorted(run_dir.glob(f"{i:03d}_*_v1.wav"))), None)
+            if take is None:
+                continue                                           # line never rendered (stopped early)
+            segments.append(Segment(i, m["character"], m["voice"], m["expression"], m["text"], take.name))
+        if not segments:
+            return None
+        if self.job:
+            self.job.detail = "menggabungkan audio" + (" + timestamp per kata" if words else "")
+        mix = captions.build_mix(segments, run_dir, run_dir / "mix", int(gap_ms), self.aligner() if words else None)
+        self.log(f"  🎬 {mix.wav.name} ({len(segments)} baris" + (", per kata" if words else "") + ")")
+        return mix
+
+    @staticmethod
+    def _write_zip(run_dir: Path, archive: Path) -> None:
+        files = sorted(run_dir.glob("[0-9][0-9][0-9]_*.wav")) + sorted(run_dir.glob("mix.*"))
+        files += [p for p in (run_dir / "script.txt",) if p.exists()]
+        with zipfile.ZipFile(archive, "w") as zf:
+            for f in files:
+                zf.write(f, f.name)
+
+
+def parse_picks(text: str) -> dict[int, int]:
+    """'3=2, 7=3' → {3: 2, 7: 3} (line number = take number)."""
+    picks = {}
+    for part in re.split(r"[,\s]+", text or ""):
+        if not part:
+            continue
+        m = re.fullmatch(r"(\d+)[=:v](\d+)", part.strip().lower())
+        if not m:
+            raise ValueError(f'Format pilihan salah: "{part}". Contoh: 3=2, 7=3')
+        picks[int(m.group(1))] = int(m.group(2))
+    return picks
 
 
 def _fmt_secs(secs: float) -> str:
