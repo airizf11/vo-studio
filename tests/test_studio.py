@@ -265,6 +265,17 @@ class TestLazyAndMix(StudioCase):
         self.studio.remix(res.run_dir, {}, words=False)
         self.assertFalse(mix2.words_srt.exists())                         # stale word captions removed
 
+    def test_caption_any_audio(self):
+        self.studio._aligner = FakeAligner()
+        src = Path(self.tmp.name) / "final edit.m4a"; make_tone(src, 2.0)
+        files = self.studio.caption_audio(src, "Halo  semua,\napa kabar?")
+        self.assertEqual(files[0].parent.name, "captions")
+        self.assertEqual([f.name.split("_", 1)[1] for f in files],
+                         ["final-edit.wav", "final-edit.words.srt", "final-edit.captions.srt", "final-edit.json"])
+        self.assertIn("Halo semua,", files[2].read_text())
+        with self.assertRaises(ValueError):
+            self.studio.caption_audio(src, "  ")
+
     def test_single_with_word_captions(self):
         self.studio._aligner = FakeAligner()
         take = self.studio.synthesize_single("andi", "netral", "Halo dunia", takes=1, words=True)[0]

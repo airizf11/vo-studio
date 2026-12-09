@@ -324,6 +324,20 @@ class Studio:
         return list(self.iter_single(voice, expression, text, takes, steps, words))
 
     # ---- timestamps ----------------------------------------------------------------------
+    def caption_audio(self, audio_file: str | Path, text: str) -> list[Path]:
+        """Word timestamps for any audio + its exact text (e.g. an edited final mix).
+        Copies the audio to output/<date>/captions/ and writes .words.srt, .captions.srt and .json next to it."""
+        text = " ".join((text or "").split())
+        if not audio_file or not text:
+            raise ValueError("Upload audio dan isi teksnya.")
+        src = Path(audio_file)
+        out = self._today() / "captions" / f"{dt.datetime.now():%H%M%S}_{slugify(src.stem, 32) or 'audio'}.wav"
+        with self._job("Caption", 0):
+            self.job.detail = f"timestamp per kata · {src.name}"
+            audio.to_mono_wav(src, out)
+            files = captions.caption_take(out, text, self.aligner())
+        return [out, *files]
+
     def aligner(self):
         if self._aligner is None:
             from .align import WordAligner

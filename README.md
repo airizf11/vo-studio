@@ -70,7 +70,8 @@ Tick **Timestamp per kata** (script or single line) to also get `*.words.srt` (o
 (short phrases for social video) and word timings in the JSON. This uses CTC forced alignment of the known text
 ([MahmoudAshraf/mms-300m-1130-forced-aligner](https://huggingface.co/MahmoudAshraf/mms-300m-1130-forced-aligner),
 ~1.2 GB, downloaded on first use; torch/transformers already come with voxcpm). Because the text is known, there are
-no misheard words; word starts typically land within a few tens of milliseconds. Numbers written as digits can't be
+no misheard words; word starts typically land within a few tens of milliseconds. The **Caption** tab does the same for any audio plus
+its exact text, e.g. a final mix you edited elsewhere (timings change after editing). Numbers written as digits can't be
 aligned and are spread over the gap between neighbours, so spell them out (`lima belas ribu`).
 
 ## Status, log and Stop

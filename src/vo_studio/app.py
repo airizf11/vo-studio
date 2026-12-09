@@ -29,6 +29,12 @@ WORDS_LABEL = "Timestamp per kata (.srt + .json) · pertama kali download model 
 MIX_HELP = ("Setelah selesai, **v1 tiap baris** otomatis digabung jadi satu audio + `mix.srt` (per baris) + "
             "`mix.json` (timeline untuk editor/AI). Mau pakai versi lain? Isi mis. `3=2, 7=3` (baris 3 pakai v2, "
             "baris 7 pakai v3) lalu **Gabung ulang**. Tidak perlu generate lagi.")
+CAPTION_HELP = (
+    "Timestamp per kata untuk **audio apa pun yang teksnya kamu tahu**: hasil editan akhir dari CapCut/Audacity, "
+    "rekamanmu sendiri, dll. Teks harus **persis** sama dengan yang diucapkan (angka tulis pakai huruf).\n"
+    "Hasil: `.captions.srt` (frasa pendek, siap untuk Reels/TikTok) · `.words.srt` (per kata) · `.json`. "
+    "Pertama kali dipakai, model timestamp (±1,2 GB) diunduh dulu."
+)
 SCRIPT_HELP = (
     "`@Tokoh = suara` · `[Tokoh/ekspresi] kalimat` · `[ekspresi] kalimat` · baris tanpa tag ikut sebelumnya.\n"
     "```\n@Sari = dinda\n@Raka = andi\n[Sari/sedih] Aku nggak nyangka kamu tega.\n[Raka/marah] Kamu yang mulai duluan!\n```"
@@ -134,6 +140,14 @@ def build_app(studio: Studio) -> gr.Blocks:
         except Stopped:
             gr.Warning(f"Dihentikan. {len(outs)} versi sempat jadi.")
             yield update()
+
+    def on_caption(audio_file, text):
+        try:
+            files = studio.caption_audio(audio_file, text or "")
+        except ValueError as e:
+            raise gr.Error(str(e))
+        preview = next((f for f in files if f.name.endswith(".captions.srt")), None)
+        return [str(f) for f in files[1:]], preview.read_text(encoding="utf-8") if preview else ""
 
     def on_stop():
         studio.request_stop()
@@ -244,6 +258,14 @@ def build_app(studio: Studio) -> gr.Blocks:
                 gr.Button("Simpan sebagai suara").click(
                     on_save_design, [design_takes, design_pick, design_voice, design_expr, description, design_text],
                     [design_status])
+        with gr.Tab("Caption"):
+            gr.Markdown(CAPTION_HELP)
+            cap_audio = gr.Audio(label="Audio", type="filepath", sources=["upload"])
+            cap_text = gr.Textbox(label="Teks persis", lines=6)
+            cap_btn = gr.Button("Buat timestamp", variant="primary")
+            cap_files = gr.Files(label="Hasil")
+            cap_preview = gr.Textbox(label="Pratinjau .captions.srt", lines=10)
+            cap_btn.click(on_caption, [cap_audio, cap_text], [cap_files, cap_preview], **GPU)
         refresh_btn.click(on_refresh, None, [voice1, expr1, default_voice, voice_add, table])
         # Stop: flag the running job (any tab) and cancel this tab's pending/running events.
         stop_btn.click(on_stop, None, None, cancels=gpu_events, queue=False)
